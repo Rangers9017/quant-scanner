@@ -1,0 +1,21 @@
+name: US Market Quant Scanner
+on:
+  schedule:
+    # ABD piyasa saatlerinde (UTC 13:00 - 21:00 / TSİ 16:00 - 00:00) her 15 dakikada bir
+    - cron: '*/15 13-21 * * 1-5'
+  workflow_dispatch:
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install yfinance pandas requests
+      - name: Run Scanner
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python scanner.py

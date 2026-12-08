@@ -2,7 +2,7 @@ name: US Market Quant Scanner
 on:
   schedule:
     # ABD piyasa saatlerinde (UTC 13:00 - 21:00 / TSİ 16:00 - 00:00) her 15 dakikada bir
-    - cron: '*/15 13-21 * * 1-5'
+    - cron: '*/30 13-21 * * 1-5'
   workflow_dispatch:
 
 jobs:

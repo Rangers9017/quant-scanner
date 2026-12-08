@@ -6,23 +6,32 @@ import requests
 import pandas as pd
 import yfinance as yf
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
-# --- STRATEJİ PARAMETRELERİ ---
+# --- ORTAK FİLTRELER ---
 MIN_PRICE = 1.00
 MAX_PRICE = 35.00
 MIN_AVG_VOL = 150_000
+
+# --- MODEL 2 (3 GÜNLÜK SESSİZ BİRİKİM) ---
 MIN_RVOL_3D = 1.80
 MIN_CR_3D = 0.70
+
+# --- MODEL 3 (SEANS İÇİ CANLI HACİM PATLAMASI) ---
+MIN_PROJ_RVOL = 2.50
+MIN_LIVE_CR = 0.70
+MIN_LIVE_GAIN = 3.0
+MAX_LIVE_GAIN = 25.0
 
 SEC_HEADERS = {"User-Agent": "QuantSignalScanner contact@quantsignal.local"}
 
 
 def send_telegram_long(html_message: str):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        print("HATA: Telegram secret bilgileri eksik!")
+        print("HATA: TELEGRAM_BOT_TOKEN veya TELEGRAM_CHAT_ID eksik!")
         return
 
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
@@ -69,6 +78,20 @@ def send_telegram_long(html_message: str):
             print(f"Telegram hatası: {e}")
 
 
+def get_ny_market_status() -> tuple[bool, int, float, str]:
+    """New York saatine göre seans durumunu ve geçen süre oranını hesaplar."""
+    ny_now = datetime.now(ZoneInfo("America/New_York"))
+    is_weekday = ny_now.weekday() < 5
+    cur_mins = ny_now.hour * 60 + ny_now.minute
+    open_mins = 9 * 60 + 30   # 09:30 EST
+    close_mins = 16 * 60      # 16:00 EST
+
+    is_open = is_weekday and (open_mins <= cur_mins < close_mins)
+    elapsed_mins = max(0, cur_mins - open_mins) if is_open else 0
+    time_ratio = min(1.0, elapsed_mins / 390.0) if is_open else 1.0
+    return is_open, elapsed_mins, time_ratio, ny_now.strftime("%H:%M EST")
+
+
 def get_midas_tradable_stocks() -> tuple[list[str], dict[str, str]]:
     """Yalnızca Midas'ta işlem gören NASDAQ ve NYSE aktif adi hisselerini (1-4 harf) döndürür."""
     urls = [
@@ -104,7 +127,6 @@ def get_midas_tradable_stocks() -> tuple[list[str], dict[str, str]]:
 
 
 def get_sec_cik_to_midas_ticker(valid_tickers: set[str]) -> dict[str, str]:
-    """SEC CIK numarasını eski Unit/Warrant yerine doğrudan NASDAQ/NYSE adi hisse koduna bağlar."""
     cik_map = {}
     try:
         resp = requests.get(
@@ -112,11 +134,9 @@ def get_sec_cik_to_midas_ticker(valid_tickers: set[str]) -> dict[str, str]:
             headers=SEC_HEADERS,
             timeout=15,
         )
-        data = resp.json()
-        for item in data.values():
+        for item in resp.json().values():
             cik_str = str(item.get("cik_str", "")).zfill(10)
             ticker = str(item.get("ticker", "")).strip().upper()
-            # Sadece NASDAQ/NYSE adi hisse havuzunda olan kodu kabul et (ATEKU yerine AGXI seçilir)
             if cik_str and ticker in valid_tickers:
                 cik_map[cik_str] = ticker
     except Exception as e:
@@ -140,7 +160,6 @@ def check_sec_s1_trap(cik: str) -> bool:
 
 
 def extract_8k_redemption_clue(index_url: str) -> str:
-    """8-K dosya sayfasından iade (redemption) veya kalan hisse sayısına dair ipucu çeker."""
     if not index_url:
         return ""
     try:
@@ -152,7 +171,6 @@ def extract_8k_redemption_clue(index_url: str) -> str:
         doc_resp = requests.get(doc_url, headers=SEC_HEADERS, timeout=12)
         plain = re.sub(r"<[^>]+>", " ", doc_resp.text)
         plain = re.sub(r"\s+", " ", plain)
-
         m = re.search(
             r"([^.]{0,120}(?:redeemed|redemption|public shares remaining)[^.]{0,140}\.)",
             plain,
@@ -166,14 +184,14 @@ def extract_8k_redemption_clue(index_url: str) -> str:
 
 
 def scan_sec_edgar_despac(valid_tickers: set[str], name_to_ticker: dict[str, str]) -> list[dict]:
-    """Model 1: Sadece Midas'ta (NASDAQ/NYSE) işlem gören taze De-SPAC / 8-K hisselerini tarar."""
+    """Model 1: SEC EDGAR üzerinden son 200 8-K dosyasını Midas uyumlu adi hisseler için tarar."""
     cik_map = get_sec_cik_to_midas_ticker(valid_tickers)
     signals = []
     seen_tickers = set()
 
     feed_url = (
         "https://www.sec.gov/cgi-bin/browse-edgar"
-        "?action=getcurrent&type=8-K&company=&dateb=&owner=include&count=100&output=atom"
+        "?action=getcurrent&type=8-K&company=&dateb=&owner=include&count=200&output=atom"
     )
     try:
         resp = requests.get(feed_url, headers=SEC_HEADERS, timeout=15)
@@ -203,7 +221,6 @@ def scan_sec_edgar_despac(valid_tickers: set[str], name_to_ticker: dict[str, str
                             ticker = v_sym
                             break
 
-                # OTC, Unit, Warrant veya Midas'ta olmayan hisseleri ele
                 if not ticker or ticker not in valid_tickers or ticker in seen_tickers:
                     continue
                 seen_tickers.add(ticker)
@@ -216,7 +233,7 @@ def scan_sec_edgar_despac(valid_tickers: set[str], name_to_ticker: dict[str, str
 
                 if has_s1_trap:
                     verdict = "⚠️ TUZAK RİSKİ (S-1 / Hisse Kilidi Açık - GİRME)"
-                    strategy = "Aktif S-1/EFFECT kaydı tespit edildi; arz patlaması short squeeze'i bozar."
+                    strategy = "Aktif S-1/EFFECT kaydı var; piyasadaki arz patlaması short squeeze'i bozar."
                 elif is_extension:
                     verdict = "⏳ SÜRE UZATMA (Henüz Birleşmedi - BEKLE)"
                     strategy = "Birleşme tarihi uzatılmış; kapanış (Item 2.01/5.01) 8-K'sı gelene kadar izle."
@@ -254,8 +271,7 @@ def scan_sec_edgar_despac(valid_tickers: set[str], name_to_ticker: dict[str, str
                         prev_p = float(df["Close"].iloc[-2])
                         chg = ((last_p - prev_p) / prev_p) * 100
                         vol = int(df["Volume"].iloc[-1])
-                        p_fmt = f"${last_p:.2f}" if last_p >= 1 else f"${last_p:.4f}"
-                        s["price_info"] = f"{p_fmt} (Günlük: %{chg:+.1f} | Hacim: {vol:,})"
+                        s["price_info"] = f"${last_p:.2f} (Günlük: %{chg:+.1f} | Hacim: {vol:,})"
                 except Exception:
                     pass
         except Exception:
@@ -264,137 +280,222 @@ def scan_sec_edgar_despac(valid_tickers: set[str], name_to_ticker: dict[str, str
     return signals[:8]
 
 
-def scan_quiet_accumulation(tickers: list[str]) -> list[dict]:
-    """Model 2: 3 Günlük Sessiz Hacim Birikimi (RVOL > 1.8 & CR > 0.70)."""
-    print(f"1. Aşama: {len(tickers)} Midas uyumlu (NASDAQ/NYSE) hisse taranıyor...")
-    liquid_candidates = []
-    batch_size = 400
+def scan_models_2_and_3(tickers: list[str], market_status: tuple[bool, int, float, str]) -> tuple[list[dict], list[dict]]:
+    """Tek turda tüm NASDAQ/NYSE hisselerini indirip hem Model 2 hem Model 3'ü hesaplar."""
+    is_open, elapsed_mins, time_ratio, _ = market_status
+    model2_hits = []
+    model3_hits = []
+    batch_size = 450
+
+    print(f"Tek turlu tarama başlıyor: {len(tickers)} hisse (Seans Açık: {is_open}, Geçen Dk: {elapsed_mins})")
 
     for i in range(0, len(tickers), batch_size):
         batch = tickers[i : i + batch_size]
         try:
-            data = yf.download(batch, period="5d", interval="1d", group_by="ticker", progress=False, threads=True)
-            for sym in batch:
-                try:
-                    df = data[sym].dropna()
-                    if len(df) < 3:
-                        continue
-                    last_close = float(df["Close"].iloc[-1])
-                    avg_vol_3d = float(df["Volume"].iloc[-3:].mean())
-                    if MIN_PRICE <= last_close <= MAX_PRICE and avg_vol_3d >= MIN_AVG_VOL:
-                        liquid_candidates.append(sym)
-                except Exception:
-                    continue
-        except Exception:
-            continue
+            data = yf.download(
+                batch,
+                period="1mo",
+                interval="1d",
+                group_by="ticker",
+                progress=False,
+                threads=6,
+                timeout=12,
+            )
+            if data.empty:
+                continue
 
-    print(f"2. Aşama: {len(liquid_candidates)} aday hisse için 25 günlük derin RVOL & CR analizi yapılıyor...")
-    hits = []
-    for i in range(0, len(liquid_candidates), 250):
-        batch = liquid_candidates[i : i + 250]
-        try:
-            data = yf.download(batch, period="1mo", interval="1d", group_by="ticker", progress=False, threads=True)
             for sym in batch:
                 try:
-                    df = data[sym].dropna()
+                    df = data[sym].dropna() if isinstance(data.columns, pd.MultiIndex) else data.dropna()
                     if len(df) < 15:
                         continue
 
-                    base_vol = float(df["Volume"].iloc[:-3].mean())
-                    if base_vol < 50_000:
+                    latest_close = float(df["Close"].iloc[-1])
+                    if not (MIN_PRICE <= latest_close <= MAX_PRICE):
                         continue
 
-                    last3 = df.iloc[-3:]
-                    prev_close = float(df["Close"].iloc[-4])
-                    rvols, crs, gains, lows = [], [], [], []
-
-                    for idx in range(3):
-                        row = last3.iloc[idx]
-                        h, l, c, v = float(row["High"]), float(row["Low"]), float(row["Close"]), float(row["Volume"])
-                        if h <= l:
-                            break
-                        rvols.append(v / base_vol)
-                        crs.append((c - l) / (h - l))
-                        ref_c = prev_close if idx == 0 else float(last3.iloc[idx - 1]["Close"])
-                        gains.append(((c - ref_c) / ref_c) * 100)
-                        lows.append(l)
-
-                    if len(rvols) < 3:
+                    # Seans açıksa son satır gelişmekte olan canlı gündür; tamamlanmış günleri ayır
+                    completed_df = df.iloc[:-1] if is_open else df
+                    if len(completed_df) < 14:
                         continue
 
-                    if (
-                        all(r >= MIN_RVOL_3D for r in rvols)
-                        and all(cr >= MIN_CR_3D for cr in crs)
-                        and lows[1] >= lows[0] * 0.99
-                        and lows[2] >= lows[1] * 0.99
-                        and all(0.5 <= g <= 15.0 for g in gains)
-                    ):
-                        last_c = float(last3["Close"].iloc[-1])
-                        avg_rvol = sum(rvols) / 3
-                        avg_cr = sum(crs) / 3
-                        verdict = (
-                            "🟢 GÜÇLÜ AL SİNYALİ (A+ Kurumsal Toplama)"
-                            if (avg_rvol >= 2.3 and avg_cr >= 0.78)
-                            else "🟡 AL / KIRILIM ADAYI (4. Gün Hacimli Geçişte Gir)"
-                        )
-                        hits.append({
-                            "ticker": sym,
-                            "price": round(last_c, 2),
-                            "verdict": verdict,
-                            "rvol_3d": [round(x, 2) for x in rvols],
-                            "cr_3d": [round(x, 2) for x in crs],
-                            "gains_3d": [round(x, 1) for x in gains],
-                            "stop": round(min(lows) * 0.98, 2),
-                            "target_1": round(last_c * 1.20, 2),
-                            "target_2": round(last_c * 1.35, 2),
-                            "avg_rvol": avg_rvol,
-                        })
+                    # --- MODEL 2: 3 GÜNLÜK SESSİZ HACİM BİRİKİMİ ---
+                    base_vol_m2 = float(completed_df["Volume"].iloc[:-3].mean())
+                    if base_vol_m2 >= MIN_AVG_VOL:
+                        last3 = completed_df.iloc[-3:]
+                        prev_close = float(completed_df["Close"].iloc[-4])
+                        rvols, crs, gains, lows = [], [], [], []
+
+                        for idx in range(3):
+                            row = last3.iloc[idx]
+                            h, l, c, v = float(row["High"]), float(row["Low"]), float(row["Close"]), float(row["Volume"])
+                            if h <= l:
+                                break
+                            rvols.append(v / base_vol_m2)
+                            crs.append((c - l) / (h - l))
+                            ref_c = prev_close if idx == 0 else float(last3.iloc[idx - 1]["Close"])
+                            gains.append(((c - ref_c) / ref_c) * 100)
+                            lows.append(l)
+
+                        if (
+                            len(rvols) == 3
+                            and all(r >= MIN_RVOL_3D for r in rvols)
+                            and all(cr >= MIN_CR_3D for cr in crs)
+                            and lows[1] >= lows[0] * 0.99
+                            and lows[2] >= lows[1] * 0.99
+                            and all(0.5 <= g <= 15.0 for g in gains)
+                        ):
+                            c_3d = float(last3["Close"].iloc[-1])
+                            avg_rvol = sum(rvols) / 3
+                            avg_cr = sum(crs) / 3
+                            verdict = (
+                                "🟢 GÜÇLÜ AL SİNYALİ (A+ Kurumsal Toplama)"
+                                if (avg_rvol >= 2.3 and avg_cr >= 0.78)
+                                else "🟡 AL / KIRILIM ADAYI (4. Gün Hacimli Geçişte Gir)"
+                            )
+                            model2_hits.append({
+                                "ticker": sym,
+                                "price": round(latest_close, 2),
+                                "verdict": verdict,
+                                "rvol_3d": [round(x, 2) for x in rvols],
+                                "cr_3d": [round(x, 2) for x in crs],
+                                "stop": round(min(lows) * 0.98, 2),
+                                "target_1": round(c_3d * 1.20, 2),
+                                "target_2": round(c_3d * 1.35, 2),
+                                "avg_rvol": avg_rvol,
+                            })
+
+                    # --- MODEL 3: SEANS İÇİ CANLI HACİM PATLAMASI (17:45 - 00:00 TSİ) ---
+                    if is_open and elapsed_mins >= 15:
+                        avg_vol_20 = float(completed_df["Volume"].iloc[-20:].mean())
+                        if avg_vol_20 >= MIN_AVG_VOL:
+                            live_row = df.iloc[-1]
+                            live_h = float(live_row["High"])
+                            live_l = float(live_row["Low"])
+                            live_c = float(live_row["Close"])
+                            live_v = float(live_row["Volume"])
+                            prev_c = float(completed_df["Close"].iloc[-1])
+
+                            if live_h > live_l and prev_c > 0:
+                                proj_vol = live_v / time_ratio
+                                proj_rvol = proj_vol / avg_vol_20
+                                live_gain = ((live_c - prev_c) / prev_c) * 100
+                                live_cr = (live_c - live_l) / (live_h - live_l)
+
+                                if (
+                                    proj_rvol >= MIN_PROJ_RVOL
+                                    and MIN_LIVE_GAIN <= live_gain <= MAX_LIVE_GAIN
+                                    and live_cr >= MIN_LIVE_CR
+                                ):
+                                    stop_m3 = round(max(live_l, prev_c) * 0.96, 2)
+                                    verdict_m3 = (
+                                        "🚀 A+ CANLI HACİM KIRILIMI (Anlık Momentum AL)"
+                                        if (proj_rvol >= 4.0 and live_cr >= 0.80)
+                                        else "⚡ CANLI HACİM ARTIŞI (VWAP Üstü Tutunmada AL)"
+                                    )
+                                    model3_hits.append({
+                                        "ticker": sym,
+                                        "price": round(live_c, 2),
+                                        "gain": round(live_gain, 1),
+                                        "proj_rvol": round(proj_rvol, 2),
+                                        "live_cr": round(live_cr, 2),
+                                        "live_vol": int(live_v),
+                                        "verdict": verdict_m3,
+                                        "stop": stop_m3,
+                                        "target_1": round(live_c * 1.15, 2),
+                                        "target_2": round(live_c * 1.30, 2),
+                                    })
                 except Exception:
                     continue
         except Exception:
             continue
 
-    hits.sort(key=lambda x: x["avg_rvol"], reverse=True)
-    return hits
+    model2_hits.sort(key=lambda x: x["avg_rvol"], reverse=True)
+    model3_hits.sort(key=lambda x: x["proj_rvol"], reverse=True)
+    return model2_hits[:10], model3_hits[:10]
 
 
 def main():
-    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    tickers, name_to_ticker = get_midas_tradable_stocks()
-    valid_set = set(tickers)
+    try:
+        now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        market_status = get_ny_market_status()
+        is_open, elapsed_mins, _, ny_time_str = market_status
 
-    acc_signals = scan_quiet_accumulation(tickers)
-    sec_signals = scan_sec_edgar_despac(valid_set, name_to_ticker)
+        tickers, name_to_ticker = get_midas_tradable_stocks()
+        valid_set = set(tickers)
 
-    blocks = [f"📊 <b>QUANTSIGNAL US (MİDAS UYUMLU RAPOR)</b>\n<code>{now_str}</code>"]
+        acc_signals, live_signals = scan_models_2_and_3(tickers, market_status)
+        sec_signals = scan_sec_edgar_despac(valid_set, name_to_ticker)
 
-    blocks.append("━━━━━━━━━━━━━━━━━━━━\n<b>[MODEL 2] 3 GÜNLÜK SESSİZ HACİM BİRİKİMİ</b>\n<i>Beklenti: %55-62 olasılıkla 2-5 günde +%15 ile +%40 arası kırılım.</i>")
-    if not acc_signals:
-        blocks.append("• Şu an RVOL &gt; 1.8 ve CR &gt; 0.70 şartını sağlayan yeni birikim adayı yok.")
-    else:
-        for s in acc_signals:
-            blocks.append(
-                f"📌 <b>{html.escape(s['ticker'])}</b> — Fiyat: <b>${s['price']}</b>\n"
-                f"• <b>Karar:</b> {html.escape(s['verdict'])}\n"
-                f"• <b>Hedefler:</b> +%20 ($<b>{s['target_1']}</b>) / +%35 ($<b>{s['target_2']}</b>)\n"
-                f"• <b>Stop-Loss:</b> $<b>{s['stop']}</b>\n"
-                f"• <b>3G Hacim (RVOL):</b> <code>{s['rvol_3d']}</code> | <b>Kapanış Gücü (CR):</b> <code>{s['cr_3d']}</code>"
-            )
+        session_label = f"🟢 SEANS AÇIK ({ny_time_str} | {elapsed_mins}. dk)" if is_open else f"🔴 SEANS KAPALI ({ny_time_str})"
+        blocks = [
+            f"📊 <b>QUANTSIGNAL US (MİDAS UYUMLU 3 MODEL)</b>\n"
+            f"<code>{now_utc}</code> | {session_label}"
+        ]
 
-    blocks.append("━━━━━━━━━━━━━━━━━━━━\n<b>[MODEL 1] MİDAS UYUMLU DE-SPAC / 8-K RADARI</b>\n<i>Sadece NASDAQ &amp; NYSE adi hisseleri listelenir (OTC ve Unit/Warrant elendi).</i>")
-    if not sec_signals:
-        blocks.append("• Son SEC akışında NASDAQ/NYSE kote yeni bir De-SPAC 8-K bildirimi yok.")
-    else:
-        for s in sec_signals:
-            clue_line = f"\n• <b>8-K İade/Lot Notu:</b> <i>{html.escape(s['clue'])}</i>" if s["clue"] else ""
-            blocks.append(
-                f"🏛 <b>{html.escape(s['company'])}</b> | Midas Kodu: <b>{html.escape(s['ticker'])}</b>\n"
-                f"• <b>Piyasa Durumu:</b> {html.escape(s['price_info'])}\n"
-                f"• <b>Karar:</b> {html.escape(s['verdict'])}{clue_line}\n"
-                f"• <b>Strateji:</b> {html.escape(s['strategy'])}"
-            )
+        # --- MODEL 3 ---
+        blocks.append(
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "<b>[MODEL 3] SEANS İÇİ CANLI HACİM PATLAMASI</b>\n"
+            "<i>Anlık hacmi kalan seans süresine oranlar (Proj. RVOL > 2.5 & Canlı CR > 0.70).</i>"
+        )
+        if not is_open:
+            blocks.append("• ABD normal seansı şu an kapalı. Model 3 hafta içi 17:45 – 00:00 TSİ arasında canlı aktifleşir.")
+        elif elapsed_mins < 15:
+            blocks.append("• Seans yeni açıldı (ilk 15 dk oynaklık koruması). 17:45 TSİ itibarıyla canlı projeksiyonlar başlar.")
+        elif not live_signals:
+            blocks.append("• Şu an canlı seans içi RVOL > 2.5 ve gün zirvesinde tutunma şartını sağlayan hisse yok.")
+        else:
+            for s in live_signals:
+                blocks.append(
+                    f"⚡ <b>{html.escape(s['ticker'])}</b> — Canlı Fiyat: <b>${s['price']}</b> (<b>%{s['gain']:+.1f}</b>)\n"
+                    f"• <b>Karar:</b> {html.escape(s['verdict'])}\n"
+                    f"• <b>Tahmini Gün Sonu Hacim:</b> Ortalamanın <b>{s['proj_rvol']}x</b> katı (Şu anki Hacim: {s['live_vol']:,})\n"
+                    f"• <b>Gün İçi Güç (CR):</b> <code>{s['live_cr']}</code> (Gün zirvesine yakın alıcılı)\n"
+                    f"• <b>Hedefler:</b> +%15 ($<b>{s['target_1']}</b>) / +%30 ($<b>{s['target_2']}</b>) | <b>Stop:</b> $<b>{s['stop']}</b>"
+                )
 
-    send_telegram_long("\n\n".join(blocks))
+        # --- MODEL 2 ---
+        blocks.append(
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "<b>[MODEL 2] 3 GÜNLÜK SESSİZ HACİM BİRİKİMİ</b>\n"
+            "<i>Beklenti: %55-62 olasılıkla 2-5 günde +%15 ile +%40 arası kırılım.</i>"
+        )
+        if not acc_signals:
+            blocks.append("• Tamamlanmış son 3 iş gününde RVOL > 1.8 ve CR > 0.70 şartını sağlayan yeni birikim adayı yok.")
+        else:
+            for s in acc_signals:
+                blocks.append(
+                    f"📌 <b>{html.escape(s['ticker'])}</b> — Fiyat: <b>${s['price']}</b>\n"
+                    f"• <b>Karar:</b> {html.escape(s['verdict'])}\n"
+                    f"• <b>Hedefler:</b> +%20 ($<b>{s['target_1']}</b>) / +%35 ($<b>{s['target_2']}</b>) | <b>Stop:</b> $<b>{s['stop']}</b>\n"
+                    f"• <b>3G Hacim (RVOL):</b> <code>{s['rvol_3d']}</code> | <b>Kapanış Gücü (CR):</b> <code>{s['cr_3d']}</code>"
+                )
+
+        # --- MODEL 1 ---
+        blocks.append(
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "<b>[MODEL 1] MİDAS UYUMLU DE-SPAC / 8-K RADARI</b>\n"
+            "<i>Sadece NASDAQ & NYSE adi hisseleri listelenir (OTC ve Unit/Warrant elendi).</i>"
+        )
+        if not sec_signals:
+            blocks.append("• Son 200 SEC 8-K dosyasında NASDAQ/NYSE kote yeni bir De-SPAC birleşme bildirimi yok.")
+        else:
+            for s in sec_signals:
+                clue_line = f"\n• <b>8-K İade/Lot Notu:</b> <i>{html.escape(s['clue'])}</i>" if s["clue"] else ""
+                blocks.append(
+                    f"🏛 <b>{html.escape(s['company'])}</b> | Midas Kodu: <b>{html.escape(s['ticker'])}</b>\n"
+                    f"• <b>Piyasa Durumu:</b> {html.escape(s['price_info'])}\n"
+                    f"• <b>Karar:</b> {html.escape(s['verdict'])}{clue_line}\n"
+                    f"• <b>Strateji:</b> {html.escape(s['strategy'])}"
+                )
+
+        send_telegram_long("\n\n".join(blocks))
+
+    except Exception as fatal_err:
+        err_msg = f"⚠️ <b>QuantSignal Çalışma Hatası:</b>\n<code>{html.escape(str(fatal_err))}</code>"
+        print(err_msg)
+        send_telegram_long(err_msg)
 
 
 if __name__ == "__main__":

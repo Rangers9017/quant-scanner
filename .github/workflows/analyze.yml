@@ -1,0 +1,27 @@
+name: On-Demand 4-Layer Stock Analyzer
+
+on:
+  repository_dispatch:
+    types: [analyze_ticker]
+  workflow_dispatch:
+    inputs:
+      ticker:
+        description: 'Analiz edilecek hisse kodu (örn: COGT, RKLB)'
+        required: true
+        default: 'COGT'
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install yfinance pandas numpy requests matplotlib mplfinance scikit-learn
+      - name: Run 4-Layer Analyzer
+        env:
+          TICKER: ${{ github.event.client_payload.ticker || github.event.inputs.ticker }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python analyzer.py

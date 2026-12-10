@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import html
 import time
@@ -16,8 +17,16 @@ def post_with_retry(url: str, retries: int = 3, **kwargs):
     for attempt in range(retries):
         try:
             resp = requests.post(url, **kwargs)
-            resp.raise_for_status()
+            if not resp.ok:
+                err_msg = f"HTTP {resp.status_code} ({url}): {resp.text[:250]}"
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt < retries - 1:
+                    last_err = RuntimeError(err_msg)
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                raise RuntimeError(err_msg)
             return resp
+        except RuntimeError:
+            raise
         except Exception as err:
             last_err = err
             if attempt < retries - 1:
@@ -41,13 +50,41 @@ def send_telegram(msg: str):
     )
 
 
+def pick_groq_model(headers: dict) -> str:
+    try:
+        resp = requests.get("https://api.groq.com/openai/v1/models", headers=headers, timeout=15)
+        if resp.ok:
+            blocked = ("whisper", "guard", "tts", "playai", "embed", "safeguard")
+            models = [
+                m["id"]
+                for m in resp.json().get("data", [])
+                if m.get("id") and not any(b in m["id"].lower() for b in blocked)
+            ]
+            for kw in ("70b", "120b", "versatile", "qwen", "gpt-oss", "llama"):
+                for mid in models:
+                    if kw in mid.lower():
+                        return mid
+            if models:
+                return models[0]
+    except Exception:
+        pass
+    return "llama-3.1-8b-instant"
+
+
+def extract_json(raw_text: str) -> dict:
+    cleaned = raw_text.strip()
+    match = re.search(r"\{[\s\S]*\}", cleaned)
+    if match:
+        cleaned = match.group(0)
+    return json.loads(cleaned)
+
+
 def fetch_arxiv_papers() -> list:
     query = (
         "(cat:cs.RO OR cat:cs.CV OR cat:eess.SY) AND "
         "(all:ROS2 OR all:\"ROS 2\" OR all:Gazebo OR all:Kalman OR all:SLAM OR "
         "all:\"object tracking\" OR all:STM32 OR all:embedded OR all:pan-tilt)"
     )
-    url = "https://export.arxiv.org/api/query"
     params = {
         "search_query": query,
         "start": 0,
@@ -56,8 +93,10 @@ def fetch_arxiv_papers() -> list:
         "sortOrder": "descending",
     }
     headers = {"User-Agent": "TechRadarBot/1.0"}
-    resp = requests.get(url, params=params, headers=headers, timeout=20)
-    resp.raise_for_status()
+    resp = requests.get("https://export.arxiv.org/api/query", params=params, headers=headers, timeout=20)
+    if not resp.ok:
+        raise RuntimeError(f"ArXiv HTTP {resp.status_code}: {resp.text[:200]}")
+
     root = ET.fromstring(resp.text)
     ns = {"atom": "http://www.w3.org/2005/Atom"}
 
@@ -88,7 +127,7 @@ def fetch_github_repos() -> list:
             headers=headers,
             timeout=15,
         )
-        if resp.status_code != 200:
+        if not resp.ok:
             continue
         for item in resp.json().get("items", []):
             full_name = item["full_name"]
@@ -133,15 +172,16 @@ GitHub Repoları:
         "Authorization": f"Bearer {API_KEY}",
         "Content-Type": "application/json",
     }
+    model_id = pick_groq_model(headers)
     body = {
-        "model": "llama-3.3-70b-versatile",
+        "model": model_id,
         "messages": [{"role": "user", "content": prompt}],
         "response_format": {"type": "json_object"},
         "temperature": 0.3,
     }
     resp = post_with_retry(url, headers=headers, json=body, timeout=45)
     raw_text = resp.json()["choices"][0]["message"]["content"]
-    return json.loads(raw_text)
+    return extract_json(raw_text)
 
 
 def main():

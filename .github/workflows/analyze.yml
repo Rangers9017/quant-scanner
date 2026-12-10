@@ -18,7 +18,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install yfinance pandas numpy requests matplotlib mplfinance scikit-learn
+      - run: pip install yfinance pandas numpy requests matplotlib mplfinance scikit-learn six
       - name: Run 4-Layer Analyzer
         env:
           TICKER: ${{ github.event.client_payload.ticker || github.event.inputs.ticker }}

@@ -10,7 +10,7 @@ LANG = os.getenv("LANG_MODE", "en").strip().lower()
 USER_TEXT = os.getenv("USER_TEXT", "").strip()
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 
 
 def post_with_retry(url: str, retries: int = 3, **kwargs):
@@ -75,13 +75,6 @@ Verilen İngilizce metni IELTS kriterlerine (Task Response, Coherence & Cohesion
 """
 
     prompt = f"{role_instruction}\n\nÖğrencinin Metni:\n\"\"\"\n{text}\n\"\"\""
-    base_url = (
-        "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent"
-        if GEMINI_API_KEY.startswith("AQ.")
-        else "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
-    )
-    url = f"{base_url}?key={GEMINI_API_KEY}"
-
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
@@ -119,9 +112,21 @@ Verilen İngilizce metni IELTS kriterlerine (Task Response, Coherence & Cohesion
             },
         },
     }
-    resp = post_with_retry(url, json=body, timeout=45)
-    raw_text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-    return json.loads(raw_text)
+
+    endpoints = [
+        f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}",
+        f"https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}",
+    ]
+
+    last_detail = ""
+    for url in endpoints:
+        resp = requests.post(url, json=body, timeout=45)
+        if resp.status_code == 200:
+            raw_text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+            return json.loads(raw_text)
+        last_detail = f"HTTP {resp.status_code}: {resp.text[:300]}"
+
+    raise RuntimeError(last_detail)
 
 
 def main():

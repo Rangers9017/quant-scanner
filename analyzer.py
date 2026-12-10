@@ -10,6 +10,7 @@ import yfinance as yf
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
 import mplfinance as mpf
 from datetime import datetime, timezone
 from sklearn.ensemble import RandomForestClassifier
@@ -84,10 +85,16 @@ def fmt_num(val) -> str:
 # ==========================================
 def run_monte_carlo(close: pd.Series, days: int = 15, sims: int = 10000) -> dict:
     log_ret = np.log(close / close.shift(1)).dropna()
-    # Son 60 gün volatilitesi ile 1 yıllık getiriyi harmanla
-    sigma = float(log_ret.tail(60).std())
-    mu_raw = float(log_ret.tail(252).mean())
-    mu = float(np.clip(mu_raw, -0.003, 0.003))  # Aşırı uç sapmaları törpüle
+    recent_ret = log_ret.tail(60)
+
+    # Tek günlük şok/gap etkisini MAD (Median Absolute Deviation) ile törpüle
+    mad = float(np.median(np.abs(recent_ret - np.median(recent_ret))))
+    sigma_robust = mad * 1.4826
+    sigma_std = float(recent_ret.std())
+    sigma = float(np.clip(0.75 * sigma_robust + 0.25 * sigma_std, 0.008, 0.065))
+
+    mu_raw = float(np.median(log_ret.tail(120)))
+    mu = float(np.clip(mu_raw, -0.002, 0.0025))
 
     last_price = float(close.iloc[-1])
     np.random.seed(42)
@@ -151,7 +158,6 @@ def run_ml_direction(df: pd.DataFrame) -> dict:
     d["bb_pos"] = (c - (bb_mid - 2 * bb_std)) / (4 * bb_std + 1e-9)
     d["cr"] = (c - l) / (h - l + 1e-9)
 
-    # Hedef: Önümüzdeki 3 iş gününde +%1.5 üzeri kapanış
     d["target"] = (c.shift(-3) / c - 1.0 > 0.015).astype(int)
 
     features = ["ret_1", "ret_3", "ret_5", "rsi", "atr_pct", "rvol", "dist_ema20", "dist_ema50", "bb_pos", "cr"]
@@ -169,7 +175,6 @@ def run_ml_direction(df: pd.DataFrame) -> dict:
     model.fit(X_train, y_train)
     val_acc = float(model.score(X_val, y_val) * 100)
 
-    # Tüm geçmişle son eğitimi yapıp bugünün olasılığını çıkar
     model.fit(train_df[features], train_df["target"])
     probs = model.predict_proba(latest_X)[0]
     up_prob = float(probs[1] * 100) if len(probs) > 1 else 50.0
@@ -191,7 +196,6 @@ def run_technical_levels(df: pd.DataFrame, atr: float) -> dict:
     high_60 = float(df60["High"].max())
     low_60 = float(df60["Low"].min())
 
-    # 24 dilimli Volume Profile (POC)
     bins = np.linspace(low_60, high_60, 25)
     vol_profile = np.zeros(24)
     for _, row in df60.iterrows():
@@ -204,14 +208,12 @@ def run_technical_levels(df: pd.DataFrame, atr: float) -> dict:
     poc_idx = int(np.argmax(vol_profile))
     poc_price = round(float((bins[poc_idx] + bins[poc_idx + 1]) / 2), 2)
 
-    # Son 40 günün en düşük dibinden Anchored VWAP
     df40 = df.tail(40).copy()
     anchor_loc = int(np.argmin(df40["Low"].values))
     avwap_df = df40.iloc[anchor_loc:]
     tp = (avwap_df["High"] + avwap_df["Low"] + avwap_df["Close"]) / 3.0
     avwap = round(float((tp * avwap_df["Volume"]).sum() / (avwap_df["Volume"].sum() + 1e-9)), 2)
 
-    # Fibonacci ve ATR Bazlı Risk Seviyeleri
     diff = high_60 - low_60
     fib_618 = round(high_60 - 0.618 * diff, 2)
     fib_382 = round(high_60 - 0.382 * diff, 2)
@@ -253,7 +255,6 @@ def run_fundamentals_and_news(ticker_obj: yf.Ticker, symbol: str) -> dict:
     short_pct = info.get("shortPercentOfFloat")
     short_str = f"%{float(short_pct) * 100:.1f}" if short_pct else "Veri Yok"
 
-    # Haberleri çek
     headlines = []
     try:
         raw_news = ticker_obj.news or []
@@ -266,7 +267,6 @@ def run_fundamentals_and_news(ticker_obj: yf.Ticker, symbol: str) -> dict:
     except Exception:
         pass
 
-    # SEC EDGAR Son 8-K & S-1/S-3 Sulandırma Kontrolü
     sec_notes = []
     try:
         resp = requests.get("https://www.sec.gov/files/company_tickers.json", headers=SEC_HEADERS, timeout=10)
@@ -307,7 +307,6 @@ def build_chart(df: pd.DataFrame, symbol: str, mc: dict, tech: dict, out_path: s
     last_date = df_plot.index[-1]
     future_dates = pd.bdate_range(start=last_date + pd.Timedelta(days=1), periods=15)
 
-    # Sağ tarafa 15 boş mum ekleyerek Monte Carlo konisine alan aç
     empty_rows = pd.DataFrame(np.nan, index=future_dates, columns=df_plot.columns)
     full_df = pd.concat([df_plot, empty_rows])
 
@@ -323,8 +322,8 @@ def build_chart(df: pd.DataFrame, symbol: str, mc: dict, tech: dict, out_path: s
 
     apds = [
         mpf.make_addplot(med_line, color="#00e5ff", linestyle="--", width=1.6),
-        mpf.make_addplot(high_line, color="#00e676", linestyle=":", width=1.1),
-        mpf.make_addplot(low_line, color="#ff5252", linestyle=":", width=1.1),
+        mpf.make_addplot(high_line, color="#00e676", linestyle=":", width=1.2),
+        mpf.make_addplot(low_line, color="#ff5252", linestyle=":", width=1.2),
     ]
 
     hlines = dict(
@@ -350,16 +349,22 @@ def build_chart(df: pd.DataFrame, symbol: str, mc: dict, tech: dict, out_path: s
     ax = axes[0]
     x_fut = np.arange(n_hist - 1, len(full_df))
     ax.fill_between(x_fut, low_line[n_hist - 1 :], high_line[n_hist - 1 :], color="#00e5ff", alpha=0.14)
+
+    legend_handles = [
+        Line2D([0], [0], color="#00e5ff", linestyle="--", lw=1.6, label=f"MC Medyan (${mc['d15_med']})"),
+        Line2D([0], [0], color="#00e676", linestyle=":", lw=1.3, label=f"MC Üst %85 (${mc['d15_high']})"),
+        Line2D([0], [0], color="#ff5252", linestyle=":", lw=1.3, label=f"MC Alt %15 (${mc['d15_low']})"),
+        Line2D([0], [0], color="#ffd54f", linestyle="-.", lw=1.2, label=f"POC (${tech['poc']})"),
+        Line2D([0], [0], color="#ba68c8", linestyle="--", lw=1.2, label=f"A-VWAP (${tech['avwap']})"),
+        Line2D([0], [0], color="#00e676", linestyle="-", lw=1.2, label=f"Hedef 1 (${tech['target_1']})"),
+        Line2D([0], [0], color="#ff1744", linestyle="-", lw=1.2, label=f"Stop (${tech['stop']})"),
+    ]
     ax.legend(
-        [
-            f"MC Medyan (${mc['d15_med']})",
-            f"MC Üst %85 (${mc['d15_high']})",
-            f"MC Alt %15 (${mc['d15_low']})",
-            f"POC (${tech['poc']}) / VWAP (${tech['avwap']})",
-        ],
+        handles=legend_handles,
         loc="upper left",
         fontsize=8,
         facecolor="#1e222d",
+        edgecolor="#363a45",
         labelcolor="white",
     )
 
@@ -387,7 +392,6 @@ def main():
 
         build_chart(hist, TICKER, mc, tech, "chart.png")
 
-        # Genel Karar Skoru
         score = 0
         if ml["up_prob"] >= 58:
             score += 1
@@ -421,7 +425,7 @@ def main():
             f"<code>{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}</code>\n\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"<b>1️⃣ MONTE CARLO OLASILIK KONİSİ (10.000 Simülasyon)</b>\n"
-            f"• <b>Günlük Ortalama Oynaklık:</b> %{mc['sigma_daily']}\n"
+            f"• <b>Günlük Ortalama Oynaklık (Robust):</b> %{mc['sigma_daily']}\n"
             f"• <b>5 İş Günü Beklenti (%70 Güven):</b> ${mc['d5_low']} — <b>${mc['d5_med']}</b> — ${mc['d5_high']}\n"
             f"• <b>15 İş Günü Beklenti (%70 Güven):</b> ${mc['d15_low']} — <b>${mc['d15_med']}</b> — ${mc['d15_high']}\n"
             f"• <b>15 Günde +%10 Hedef İhtimali:</b> <b>%{mc['prob_up10']}</b> | <b>-%7 Stop İhtimali:</b> %{mc['prob_dn7']}\n\n"

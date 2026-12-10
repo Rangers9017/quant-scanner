@@ -116,7 +116,13 @@ Makaleler:
 GitHub Repoları:
 {json.dumps(repos, ensure_ascii=False)}
 """
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+    base_url = (
+        "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent"
+        if GEMINI_API_KEY.startswith("AQ.")
+        else "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+    )
+    url = f"{base_url}?key={GEMINI_API_KEY}"
+
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
@@ -170,7 +176,7 @@ def main():
         digest = summarize_with_gemini(papers, repos)
 
         lines = [
-            f"🛰️ <b>MÜHENDİSLİK, ROBOTİK & ARXIV RADARI</b>",
+            "🛰️ <b>MÜHENDİSLİK, ROBOTİK & ARXIV RADARI</b>",
             f"<code>{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}</code>\n",
             "<b>📄 ÖNE ÇIKAN 3 AKADEMİK YAYIN (ArXiv)</b>",
         ]

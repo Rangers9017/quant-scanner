@@ -76,57 +76,88 @@ def parse_standings(league_code: str) -> tuple[list, str]:
     return rows, gs_id
 
 
+def parse_event_item(ev: dict, comp_label: str) -> dict | None:
+    raw_date = ev.get("date", "")
+    if not raw_date:
+        return None
+    dt_utc = datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
+    dt_tr = dt_utc.astimezone(TR_TZ)
+
+    comp = (ev.get("competitions") or [{}])[0]
+    status_type = comp.get("status", {}).get("type", {})
+    state = status_type.get("state", "pre")  # pre, in, post
+
+    home_team, away_team = "?", "?"
+    home_score, away_score = "-", "-"
+    is_gs_match = False
+
+    for c in comp.get("competitors", []):
+        team_obj = c.get("team", {})
+        t_name = team_obj.get("shortDisplayName") or team_obj.get("displayName") or "?"
+        full_name = (team_obj.get("displayName") or t_name).lower()
+        if "galatasaray" in full_name:
+            is_gs_match = True
+
+        sc = c.get("score", "")
+        if isinstance(sc, dict):
+            sc_val = str(sc.get("displayValue", "-")).strip() or "-"
+        else:
+            sc_val = str(sc).strip() or "-"
+
+        if c.get("homeAway") == "home":
+            home_team, home_score = t_name, sc_val
+        else:
+            away_team, away_score = t_name, sc_val
+
+    if not is_gs_match:
+        return None
+
+    return {
+        "dt_tr": dt_tr,
+        "league": comp_label,
+        "state": state,
+        "home": home_team,
+        "away": away_team,
+        "home_score": home_score,
+        "away_score": away_score,
+    }
+
+
 def fetch_team_events(gs_id: str) -> list:
     leagues = [
         ("tur.1", "Süper Lig"),
         ("uefa.champions", "Şampiyonlar Ligi"),
         ("tur.cup", "Türkiye Kupası"),
     ]
-    seen_ids = set()
+    now_tr = datetime.now(TR_TZ)
+    start_d = now_tr.strftime("%Y%m%d")
+    end_d = (now_tr + timedelta(days=45)).strftime("%Y%m%d")
+
+    seen_keys = set()
     events_out = []
 
     for code, comp_label in leagues:
-        try:
-            url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{code}/teams/{gs_id}/schedule"
-            resp = requests.get(url, headers=HEADERS, timeout=12)
-            if not resp.ok:
-                continue
-            for ev in resp.json().get("events", []):
-                ev_id = str(ev.get("id", ""))
-                if not ev_id or ev_id in seen_ids:
+        urls = [
+            f"https://site.api.espn.com/apis/site/v2/sports/soccer/{code}/teams/{gs_id}/schedule",
+            f"https://site.api.espn.com/apis/site/v2/sports/soccer/{code}/teams/{gs_id}/schedule?fixture=true",
+            f"https://site.api.espn.com/apis/site/v2/sports/soccer/{code}/scoreboard?dates={start_d}-{end_d}",
+        ]
+        for url in urls:
+            try:
+                resp = requests.get(url, headers=HEADERS, timeout=12)
+                if not resp.ok:
                     continue
-                seen_ids.add(ev_id)
-
-                raw_date = ev.get("date", "")
-                dt_utc = datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
-                dt_tr = dt_utc.astimezone(TR_TZ)
-
-                comp = (ev.get("competitions") or [{}])[0]
-                status_type = comp.get("status", {}).get("type", {})
-                state = status_type.get("state", "pre")  # pre, in, post
-
-                home_team, away_team = "?", "?"
-                home_score, away_score = "-", "-"
-                for c in comp.get("competitors", []):
-                    t_name = c.get("team", {}).get("shortDisplayName") or c.get("team", {}).get("displayName") or "?"
-                    sc = c.get("score", {})
-                    sc_val = sc.get("displayValue", "-") if isinstance(sc, dict) else str(sc)
-                    if c.get("homeAway") == "home":
-                        home_team, home_score = t_name, sc_val
-                    else:
-                        away_team, away_score = t_name, sc_val
-
-                events_out.append({
-                    "dt_tr": dt_tr,
-                    "league": comp_label,
-                    "state": state,
-                    "home": home_team,
-                    "away": away_team,
-                    "home_score": home_score,
-                    "away_score": away_score,
-                })
-        except Exception:
-            continue
+                for ev in resp.json().get("events", []):
+                    parsed = parse_event_item(ev, comp_label)
+                    if not parsed:
+                        continue
+                    dedup_key = (parsed["dt_tr"].date(), parsed["home"], parsed["away"])
+                    if dedup_key in seen_keys:
+                        continue
+                    seen_keys.add(dedup_key)
+                    events_out.append(parsed)
+            except Exception:
+                continue
 
     events_out.sort(key=lambda x: x["dt_tr"])
     return events_out

@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 
 
 def post_with_retry(url: str, retries: int = 3, **kwargs):
@@ -47,7 +47,7 @@ def fetch_arxiv_papers() -> list:
         "(all:ROS2 OR all:\"ROS 2\" OR all:Gazebo OR all:Kalman OR all:SLAM OR "
         "all:\"object tracking\" OR all:STM32 OR all:embedded OR all:pan-tilt)"
     )
-    url = "http://export.arxiv.org/api/query"
+    url = "https://export.arxiv.org/api/query"
     params = {
         "search_query": query,
         "start": 0,
@@ -55,7 +55,9 @@ def fetch_arxiv_papers() -> list:
         "sortBy": "submittedDate",
         "sortOrder": "descending",
     }
-    resp = requests.get(url, params=params, timeout=20)
+    headers = {"User-Agent": "TechRadarBot/1.0"}
+    resp = requests.get(url, params=params, headers=headers, timeout=20)
+    resp.raise_for_status()
     root = ET.fromstring(resp.text)
     ns = {"atom": "http://www.w3.org/2005/Atom"}
 
@@ -77,7 +79,7 @@ def fetch_github_repos() -> list:
     ]
     repos = []
     seen = set()
-    headers = {"Accept": "application/vnd.github+json", "User-Agent": "TechRadarBot"}
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "TechRadarBot/1.0"}
 
     for q in queries:
         resp = requests.get(
@@ -116,13 +118,6 @@ Makaleler:
 GitHub Repoları:
 {json.dumps(repos, ensure_ascii=False)}
 """
-    base_url = (
-        "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent"
-        if GEMINI_API_KEY.startswith("AQ.")
-        else "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
-    )
-    url = f"{base_url}?key={GEMINI_API_KEY}"
-
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
@@ -160,9 +155,21 @@ GitHub Repoları:
             },
         },
     }
-    resp = post_with_retry(url, json=body, timeout=45)
-    raw_text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-    return json.loads(raw_text)
+
+    endpoints = [
+        f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}",
+        f"https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}",
+    ]
+
+    last_detail = ""
+    for url in endpoints:
+        resp = requests.post(url, json=body, timeout=45)
+        if resp.status_code == 200:
+            raw_text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+            return json.loads(raw_text)
+        last_detail = f"HTTP {resp.status_code}: {resp.text[:300]}"
+
+    raise RuntimeError(last_detail)
 
 
 def main():

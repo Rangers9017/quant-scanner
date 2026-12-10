@@ -15,13 +15,12 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 API_KEY = (os.getenv("GROQ_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip()
 
 BIST_WATCHLIST = [
-    "SUMAS.IS", "ASELS.IS", "KONTR.IS", "MIATK.IS", "SDTTR.IS", "ALTNY.IS",
-    "ONRYT.IS", "PAPIL.IS", "PATEK.IS", "REEDR.IS", "YEOTK.IS", "ASTOR.IS",
-    "EUPWR.IS", "SMRTG.IS", "GESAN.IS", "ALFAS.IS", "THYAO.IS", "PGSUS.IS",
-    "TAVHL.IS", "TUPRS.IS", "FROTO.IS", "DOAS.IS", "TTRAK.IS", "KCHOL.IS",
-    "SISE.IS", "EREGL.IS", "BIMAS.IS", "MGROS.IS", "TCELL.IS", "TTKOM.IS",
-    "AKBNK.IS", "YKBNK.IS", "ISCTR.IS", "GARAN.IS", "ENKAI.IS", "KOZAL.IS",
-    "SASA.IS", "GUBRF.IS"
+    "SUMAS.IS", "CMBTN.IS", "ALCAR.IS", "ASELS.IS", "KONTR.IS", "MIATK.IS",
+    "SDTTR.IS", "ALTNY.IS", "ONRYT.IS", "PAPIL.IS", "PATEK.IS", "REEDR.IS",
+    "YEOTK.IS", "ASTOR.IS", "EUPWR.IS", "SMRTG.IS", "GESAN.IS", "THYAO.IS",
+    "PGSUS.IS", "TUPRS.IS", "FROTO.IS", "KCHOL.IS", "SISE.IS", "EREGL.IS",
+    "BIMAS.IS", "TCELL.IS", "AKBNK.IS", "YKBNK.IS", "ISCTR.IS", "GARAN.IS",
+    "ENKAI.IS", "KOZAL.IS", "SASA.IS", "GUBRF.IS"
 ]
 
 
@@ -99,17 +98,29 @@ def scan_bist_anomalies() -> list:
         interval="1d",
         group_by="ticker",
         progress=False,
-        threads=True,
+        threads=False,
     )
+    if raw is None or raw.empty:
+        raise RuntimeError("Yahoo Finance üzerinden BİST fiyat verisi alınamadı.")
+
     movers = []
+    has_multi = isinstance(raw.columns, pd.MultiIndex)
+    level0 = set(raw.columns.get_level_values(0)) if has_multi else set()
+
     for symbol in BIST_WATCHLIST:
         try:
-            df = raw[symbol].dropna(subset=["Close", "Volume"])
+            if has_multi:
+                if symbol not in level0:
+                    continue
+                df = raw[symbol].dropna(subset=["Close"])
+            else:
+                df = raw.dropna(subset=["Close"])
+
             if len(df) < 15:
                 continue
 
             close = df["Close"]
-            vol = df["Volume"]
+            vol = df["Volume"].fillna(0)
 
             last_c = float(close.iloc[-1])
             prev_c = float(close.iloc[-2])
@@ -141,60 +152,80 @@ def scan_bist_anomalies() -> list:
         except Exception:
             continue
 
+    if not movers:
+        raise RuntimeError("İzleme listesindeki hiçbir BİST hissesi işlenemedi.")
+
     movers.sort(key=lambda x: x["score"], reverse=True)
     return movers[:10]
 
 
-def fetch_kap_disclosures() -> list:
+def fetch_kap_and_news(top_tickers: list) -> list:
     items = []
     seen_titles = set()
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
-    # 1. Doğrudan KAP API denemesi
-    try:
-        kap_headers = {
-            "User-Agent": "Mozilla/5.0",
-            "Accept": "application/json",
-            "Referer": "https://www.kap.org.tr/tr/bildirim-sorgu",
-        }
-        r = requests.get("https://www.kap.org.tr/tr/api/disclosures", headers=kap_headers, timeout=6)
-        if r.ok and isinstance(r.json(), list):
-            for entry in r.json()[:30]:
-                comp = entry.get("stockCodes") or entry.get("companyName") or ""
-                title = entry.get("title") or entry.get("subject") or ""
-                idx = entry.get("disclosureIndex") or ""
-                full_t = f"{comp}: {title}".strip(": ")
-                if full_t and full_t not in seen_titles:
-                    seen_titles.add(full_t)
-                    link = f"https://www.kap.org.tr/tr/Bildirim/{idx}" if idx else "https://www.kap.org.tr"
-                    items.append({"title": full_t, "url": link, "source": "KAP"})
-    except Exception:
-        pass
-
-    # 2. Yedek ve destekleyici kaynak: Son 48 saatlik kritik KAP haber akışı
-    queries = [
-        'site:kap.org.tr ("Yeni İş İlişkisi" OR "Sermaye Artırımı" OR "Pay Geri Alım" OR "İhale" OR "Sözleşme")',
-        '"KAP" ("yeni iş ilişkisi" OR "bedelsiz" OR "geri alım" OR "ihale kazandı") when:2d',
+    # 1. Bing News TR RSS (GitHub Actions IP'lerini engellemez)
+    bing_queries = [
+        "KAP yeni iş ilişkisi ihale sözleşme hisse",
+        "KAP bedelsiz sermaye artırımı geri alım temettü",
+        "Borsa İstanbul KAP bildirimi şirket haberleri",
     ]
-    for q in queries:
+    for q in bing_queries:
         try:
-            rss_url = "https://news.google.com/rss/search"
-            params = {"q": q, "hl": "tr", "gl": "TR", "ceid": "TR:tr"}
-            resp = requests.get(rss_url, params=params, headers={"User-Agent": "Mozilla/5.0"}, timeout=12)
+            resp = requests.get(
+                "https://www.bing.com/news/search",
+                params={"q": q, "format": "rss", "mkt": "tr-TR"},
+                headers=headers,
+                timeout=12,
+            )
             if not resp.ok:
                 continue
             root = ET.fromstring(resp.text)
-            for item in root.findall(".//item")[:12]:
+            for item in root.findall(".//item")[:8]:
                 t_el = item.find("title")
                 l_el = item.find("link")
                 if t_el is not None and t_el.text:
                     clean_t = t_el.text.strip()
                     if clean_t not in seen_titles:
                         seen_titles.add(clean_t)
-                        items.append({
-                            "title": clean_t,
-                            "url": l_el.text.strip() if l_el is not None else "https://www.kap.org.tr",
-                            "source": "KAP/Haber",
-                        })
+                        link = l_el.text.strip() if l_el is not None and l_el.text else "https://www.kap.org.tr"
+                        items.append({"title": clean_t, "url": link, "source": "KAP/Finans"})
+        except Exception:
+            continue
+
+    # 2. BloombergHT RSS (Şirket ve Borsa haberleri)
+    try:
+        bht = requests.get("https://www.bloomberght.com/rss", headers=headers, timeout=12)
+        if bht.ok:
+            root = ET.fromstring(bht.text)
+            keywords = ("kap", "borsa", "hisse", "bedelsiz", "geri alım", "ihale", "sözleşme", "temettü", "bilanço", "yatırım")
+            for item in root.findall(".//item")[:25]:
+                t_el = item.find("title")
+                l_el = item.find("link")
+                if t_el is not None and t_el.text:
+                    clean_t = t_el.text.strip()
+                    if any(k in clean_t.lower() for k in keywords) and clean_t not in seen_titles:
+                        seen_titles.add(clean_t)
+                        link = l_el.text.strip() if l_el is not None and l_el.text else "https://www.bloomberght.com"
+                        items.append({"title": clean_t, "url": link, "source": "BloombergHT"})
+    except Exception:
+        pass
+
+    # 3. Hacim/Fiyat anomalisi yapan ilk 3 hissenin kendi haberleri
+    for tk in top_tickers[:3]:
+        try:
+            raw_news = yf.Ticker(f"{tk}.IS").news or []
+            for n in raw_news[:2]:
+                content = n.get("content", n)
+                title = content.get("title", "").strip()
+                link = (
+                    content.get("canonicalUrl", {}).get("url")
+                    if isinstance(content.get("canonicalUrl"), dict)
+                    else n.get("link", "https://www.kap.org.tr")
+                )
+                if title and title not in seen_titles:
+                    seen_titles.add(title)
+                    items.append({"title": f"[{tk}] {title}", "url": link or "https://www.kap.org.tr", "source": tk})
         except Exception:
             continue
 
@@ -204,11 +235,11 @@ def fetch_kap_disclosures() -> list:
 def analyze_with_groq(movers: list, kap_items: list) -> dict:
     prompt = f"""
 Sen Borsa İstanbul (BİST) kantitatif analisti ve KAP bildirim uzmanısın.
-Aşağıda izleme listesindeki hisselerin anlık hacim/fiyat anomalileri ile son KAP bildirimleri yer alıyor.
+Aşağıda izleme listesindeki hisselerin son hacim/fiyat anomalileri ile KAP/şirket haber akışı yer alıyor.
 
 Görevlerin:
-1. "top_movers": Hacim artışı (RVOL >= 1.4) veya fiyat hareketi en dikkat çekici 5 hisseyi seç; her biri için 1 cümlelik net teknik yorum yaz (ör. "20 günlük zirve kırılımı ve 2.4x hacim onayı", "Aşırı satım bölgesinde tepki hacmi").
-2. "kap_highlights": Ham KAP listesindeki rutin/gürültü bildirimleri (MKK saklama bakiyesi, fon portföy dağılımı, standart sorumluluk beyanı) ELE. Yalnızca hisse fiyatını etkileyebilecek önemli gelişmeleri (yeni iş ilişkisi, ihale, sermaye artırımı, geri alım, temettü, yatırım) en fazla 5 madde halinde özetle. Önemli bildirim yoksa boş liste döndür.
+1. "top_movers": Hacim artışı (RVOL) veya fiyat değişimi en dikkat çekici 5 hisseyi seç; her biri için 1 cümlelik net teknik yorum yaz (haber listesinde bu hisseyle ilgili bir gelişme varsa yorumda mutlaka bağla).
+2. "kap_highlights": Haber/KAP listesindeki genel piyasa yorumlarını ele; şirket bazlı somut gelişmeleri (yeni iş ilişkisi, ihale, sözleşme, sermaye artırımı, geri alım, temettü, yatırım, bilanço) en fazla 5 madde halinde özetle. Şirket bazlı haber yoksa boş liste döndür.
 
 Yanıtını SADECE aşağıdaki geçerli JSON formatında ver:
 {{
@@ -219,14 +250,14 @@ Yanıtını SADECE aşağıdaki geçerli JSON formatında ver:
       "price": 100.5,
       "chg_pct": 4.2,
       "rvol": 2.1,
-      "note": "Kısa teknik yorum"
+      "note": "Kısa teknik ve haber bağlantılı yorum"
     }}
   ],
   "kap_highlights": [
     {{
       "ticker_or_company": "Şirket / Kod",
       "summary": "Bildirimin özeti ve olası etkisi",
-      "url": "bildirim linki"
+      "url": "haber linki"
     }}
   ]
 }}
@@ -234,7 +265,7 @@ Yanıtını SADECE aşağıdaki geçerli JSON formatında ver:
 Hacim & Fiyat Verileri:
 {json.dumps(movers, ensure_ascii=False)}
 
-Ham KAP Bildirimleri:
+KAP & Şirket Haber Akışı:
 {json.dumps(kap_items, ensure_ascii=False)}
 """
     url = "https://api.groq.com/openai/v1/chat/completions"
@@ -261,7 +292,8 @@ def main():
             return
 
         movers = scan_bist_anomalies()
-        kap_items = fetch_kap_disclosures()
+        top_tickers = [m["ticker"] for m in movers]
+        kap_items = fetch_kap_and_news(top_tickers)
         digest = analyze_with_groq(movers, kap_items)
 
         tr_now = datetime.now(timezone(timedelta(hours=3))).strftime("%Y-%m-%d %H:%M TSİ")
@@ -280,16 +312,18 @@ def main():
                 f"   • {html.escape(str(m['note']))}"
             )
 
-        lines.append("\n<b>📢 KRİTİK KAP BİLDİRİMLERİ (Filtrelenmiş)</b>")
+        lines.append("\n<b>📢 KRİTİK KAP & ŞİRKET GELİŞMELERİ</b>")
         kap_list = digest.get("kap_highlights", [])
         if kap_list:
             for k in kap_list[:5]:
+                raw_url = str(k.get("url", "https://www.kap.org.tr"))
+                safe_url = raw_url if raw_url.startswith("http") else "https://www.kap.org.tr"
                 lines.append(
                     f"• <b>{html.escape(str(k['ticker_or_company']))}:</b> {html.escape(str(k['summary']))} "
-                    f"(<a href=\"{html.escape(str(k['url']))}\">Detay</a>)"
+                    f"(<a href=\"{html.escape(safe_url)}\">Detay</a>)"
                 )
         else:
-            lines.append("• Son taramada fiyatlamayı etkileyecek kritik yeni KAP bildirimi tespit edilmedi.")
+            lines.append("• Son taramada şirket bazlı kritik yeni KAP gelişmesi tespit edilmedi.")
 
         lines.append("\n💡 <i>Tekil BİST hissesi için 4 katmanlı analiz:</i> <code>SUMAS.IS</code>")
         send_telegram("\n".join(lines))

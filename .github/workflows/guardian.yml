@@ -1,0 +1,39 @@
+name: Portfolio Guardian & Alerts
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'check, status, add, remove'
+        required: true
+        default: 'check'
+      payload:
+        description: 'Komut parametreleri (örn: COGT 27.32 13.40)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install yfinance pandas numpy requests
+      - name: Run Portfolio Guardian
+        env:
+          ACTION: ${{ github.event.inputs.action }}
+          PAYLOAD: ${{ github.event.inputs.payload }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python guardian.py
+      - name: Save Updated Positions
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add positions.json
+          git diff --staged --quiet || (git commit -m "chore: update positions.json" && git push)

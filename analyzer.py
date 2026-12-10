@@ -23,6 +23,20 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 SEC_HEADERS = {"User-Agent": "QuantSignalAnalyzer contact@quantsignal.local"}
 
 
+def post_with_retry(url: str, retries: int = 3, **kwargs):
+    last_err = None
+    for attempt in range(retries):
+        try:
+            resp = requests.post(url, **kwargs)
+            resp.raise_for_status()
+            return resp
+        except Exception as err:
+            last_err = err
+            if attempt < retries - 1:
+                time.sleep(1.5 * (attempt + 1))
+    raise last_err
+
+
 def send_telegram_text(html_message: str):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         print("Telegram bilgileri eksik!")
@@ -43,7 +57,7 @@ def send_telegram_text(html_message: str):
         chunks.append(current.strip())
 
     for chunk in chunks:
-        requests.post(
+        post_with_retry(
             url,
             json={
                 "chat_id": TELEGRAM_CHAT_ID,
@@ -51,9 +65,9 @@ def send_telegram_text(html_message: str):
                 "parse_mode": "HTML",
                 "disable_web_page_preview": True,
             },
-            timeout=15,
+            timeout=20,
         )
-        time.sleep(0.3)
+        time.sleep(0.5)
 
 
 def send_telegram_photo(image_path: str, caption: str):
@@ -61,12 +75,15 @@ def send_telegram_photo(image_path: str, caption: str):
         return
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto"
     with open(image_path, "rb") as f:
-        requests.post(
-            url,
-            data={"chat_id": TELEGRAM_CHAT_ID, "caption": caption[:1000], "parse_mode": "HTML"},
-            files={"photo": f},
-            timeout=25,
-        )
+        photo_bytes = f.read()
+
+    post_with_retry(
+        url,
+        data={"chat_id": TELEGRAM_CHAT_ID, "caption": caption[:1000], "parse_mode": "HTML"},
+        files={"photo": ("chart.png", photo_bytes, "image/png")},
+        timeout=30,
+    )
+    time.sleep(1.0)
 
 
 def fmt_num(val) -> str:
@@ -87,7 +104,6 @@ def run_monte_carlo(close: pd.Series, days: int = 15, sims: int = 10000) -> dict
     log_ret = np.log(close / close.shift(1)).dropna()
     recent_ret = log_ret.tail(60)
 
-    # Tek günlük şok/gap etkisini MAD (Median Absolute Deviation) ile törpüle
     mad = float(np.median(np.abs(recent_ret - np.median(recent_ret))))
     sigma_robust = mad * 1.4826
     sigma_std = float(recent_ret.std())

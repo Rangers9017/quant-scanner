@@ -1,0 +1,30 @@
+name: Language & Anki Coach
+
+on:
+  workflow_dispatch:
+    inputs:
+      lang:
+        description: 'en veya de'
+        required: true
+        default: 'en'
+      text:
+        description: 'Değerlendirilecek metin'
+        required: true
+
+jobs:
+  coach:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install requests
+      - name: Run Language Coach
+        env:
+          LANG_MODE: ${{ github.event.inputs.lang }}
+          USER_TEXT: ${{ github.event.inputs.text }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python lang_coach.py

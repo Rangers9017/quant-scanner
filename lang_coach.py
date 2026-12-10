@@ -10,7 +10,7 @@ LANG = os.getenv("LANG_MODE", "en").strip().lower()
 USER_TEXT = os.getenv("USER_TEXT", "").strip()
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+API_KEY = (os.getenv("GROQ_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip()
 
 
 def post_with_retry(url: str, retries: int = 3, **kwargs):
@@ -62,7 +62,7 @@ Verilen Almanca metni değerlendir:
 1. Seviye tahmini (örn. A1.2, A2.1) ve genel doğruluk skoru (10 üzerinden) ver.
 2. Gramer hatalarını (Artikel der/die/das, fiil çekimi, Satzbau kelime sırası, Dativ/Akkusativ) net Türkçe açıklamalarla listele.
 3. Metnin tamamen doğal ve doğru Almanca halini yaz.
-4. Öğrencinin yaptığı hatalardan veya öğrenmesi gereken kelimelerden 3-6 adet Anki çalışma kartı oluştur (Front: Türkçe ipucu veya boşluk doldurma sorusu, Back: Doğru Almanca ifade + kısa kural).
+4. Öğrencinin yaptığı hatalardan veya öğrenmesi gereken kelimelerden 3-6 adet Anki çalışma kartı oluştur (front: Türkçe ipucu veya boşluk doldurma sorusu, back: Doğru Almanca ifade + kısa kural).
 """
     else:
         role_instruction = """
@@ -71,68 +71,59 @@ Verilen İngilizce metni IELTS kriterlerine (Task Response, Coherence & Cohesion
 1. Tahmini IELTS Band skoru (örn. Band 6.0) ve 4 kriterin kısa puanını ver.
 2. Gramer, prepozisyon, kelime seçimi (collocation) ve cümle yapısı hatalarını Türkçe açıklamalarla düzelt.
 3. Metnin Band 7.5+ seviyesinde daha akıcı ve akademik/doğal yeniden yazılmış halini ver.
-4. Öğrencinin yaptığı hatalardan veya geliştirebileceği kelimelerden 3-6 adet Anki çalışma kartı oluştur (Front: Hatalı kullanımın düzeltme sorusu veya Türkçe karşılığı, Back: Doğru İngilizce ifade + örnek cümle).
+4. Öğrencinin yaptığı hatalardan veya geliştirebileceği kelimelerden 3-6 adet Anki çalışma kartı oluştur (front: Hatalı kullanımın düzeltme sorusu veya Türkçe karşılığı, back: Doğru İngilizce ifade + örnek cümle).
 """
 
-    prompt = f"{role_instruction}\n\nÖğrencinin Metni:\n\"\"\"\n{text}\n\"\"\""
-    body = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "responseMimeType": "application/json",
-            "responseSchema": {
-                "type": "OBJECT",
-                "properties": {
-                    "score_badge": {"type": "STRING"},
-                    "corrected_text": {"type": "STRING"},
-                    "mistakes": {
-                        "type": "ARRAY",
-                        "items": {
-                            "type": "OBJECT",
-                            "properties": {
-                                "wrong": {"type": "STRING"},
-                                "right": {"type": "STRING"},
-                                "explanation_tr": {"type": "STRING"},
-                            },
-                            "required": ["wrong", "right", "explanation_tr"],
-                        },
-                    },
-                    "anki_cards": {
-                        "type": "ARRAY",
-                        "items": {
-                            "type": "OBJECT",
-                            "properties": {
-                                "front": {"type": "STRING"},
-                                "back": {"type": "STRING"},
-                            },
-                            "required": ["front", "back"],
-                        },
-                    },
-                },
-                "required": ["score_badge", "corrected_text", "mistakes", "anki_cards"],
-            },
-        },
+    prompt = f"""{role_instruction}
+
+Yanıtını SADECE aşağıdaki şemaya uygun geçerli bir JSON nesnesi olarak döndür:
+{{
+  "score_badge": "Tahmini puan / seviye özeti",
+  "corrected_text": "Metnin tamamen düzeltilmiş doğal hali",
+  "mistakes": [
+    {{
+      "wrong": "Hatalı kısım",
+      "right": "Doğru kullanım",
+      "explanation_tr": "Kısa ve net Türkçe gramer/kelime açıklaması"
+    }}
+  ],
+  "anki_cards": [
+    {{
+      "front": "Kart ön yüzü (soru veya Türkçe ipucu)",
+      "back": "Kart arka yüzü (doğru ifade ve örnek)"
+    }}
+  ]
+}}
+
+Öğrencinin Metni:
+\"\"\"
+{text}
+\"\"\"
+"""
+    url = "https://api.groq.com/openai/v1/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {API_KEY}",
+        "Content-Type": "application/json",
     }
-
-    endpoints = [
-        f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}",
-        f"https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}",
-    ]
-
-    last_detail = ""
-    for url in endpoints:
-        resp = requests.post(url, json=body, timeout=45)
-        if resp.status_code == 200:
-            raw_text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-            return json.loads(raw_text)
-        last_detail = f"HTTP {resp.status_code}: {resp.text[:300]}"
-
-    raise RuntimeError(last_detail)
+    body = {
+        "model": "llama-3.3-70b-versatile",
+        "messages": [{"role": "user", "content": prompt}],
+        "response_format": {"type": "json_object"},
+        "temperature": 0.3,
+    }
+    resp = post_with_retry(url, headers=headers, json=body, timeout=45)
+    raw_text = resp.json()["choices"][0]["message"]["content"]
+    return json.loads(raw_text)
 
 
 def main():
     try:
         if not USER_TEXT:
             send_telegram_text("⚠️ Lütfen komuttan sonra metin yaz. Örnek:\n<code>/en I am agree with this idea because it improve productivity.</code>")
+            return
+
+        if not API_KEY:
+            send_telegram_text("⚠️ <b>API Anahtarı</b> GitHub Secrets içinde tanımlı değil!")
             return
 
         res = evaluate_text(LANG, USER_TEXT)

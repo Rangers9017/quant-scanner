@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+API_KEY = (os.getenv("GROQ_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip()
 
 
 def post_with_retry(url: str, retries: int = 3, **kwargs):
@@ -106,11 +106,21 @@ def fetch_github_repos() -> list:
     return repos[:10]
 
 
-def summarize_with_gemini(papers: list, repos: list) -> dict:
+def summarize_with_llm(papers: list, repos: list) -> dict:
     prompt = f"""
 Sen robotik, kontrol sistemleri, bilgisayarlı görü (OpenCV/Kalman) ve gömülü sistemler (STM32/ROS 2) alanında çalışan kıdemli bir Ar-Ge mühendisisin.
 Aşağıdaki yeni ArXiv makaleleri ve GitHub repoları arasından sahada en işe yarar, en pratik 3 makaleyi ve 3 GitHub reposunu seç.
 Her biri için kısa, net, teknik değeri vurgulayan Türkçe özet yaz (pazarlama dili kullanma, doğrudan ne çözdüğünü ve hangi algoritmayı/donanımı kullandığını yaz).
+
+Yanıtını SADECE aşağıdaki şemaya uygun geçerli bir JSON nesnesi olarak döndür:
+{{
+  "papers": [
+    {{"title": "Makale başlığı", "tr_summary": "Türkçe teknik özet", "url": "makale linki"}}
+  ],
+  "repos": [
+    {{"name": "kullanici/repo", "stars": 10, "tr_summary": "Türkçe teknik özet", "url": "repo linki"}}
+  ]
+}}
 
 Makaleler:
 {json.dumps(papers, ensure_ascii=False)}
@@ -118,69 +128,31 @@ Makaleler:
 GitHub Repoları:
 {json.dumps(repos, ensure_ascii=False)}
 """
-    body = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "responseMimeType": "application/json",
-            "responseSchema": {
-                "type": "OBJECT",
-                "properties": {
-                    "papers": {
-                        "type": "ARRAY",
-                        "items": {
-                            "type": "OBJECT",
-                            "properties": {
-                                "title": {"type": "STRING"},
-                                "tr_summary": {"type": "STRING"},
-                                "url": {"type": "STRING"},
-                            },
-                            "required": ["title", "tr_summary", "url"],
-                        },
-                    },
-                    "repos": {
-                        "type": "ARRAY",
-                        "items": {
-                            "type": "OBJECT",
-                            "properties": {
-                                "name": {"type": "STRING"},
-                                "stars": {"type": "INTEGER"},
-                                "tr_summary": {"type": "STRING"},
-                                "url": {"type": "STRING"},
-                            },
-                            "required": ["name", "stars", "tr_summary", "url"],
-                        },
-                    },
-                },
-                "required": ["papers", "repos"],
-            },
-        },
+    url = "https://api.groq.com/openai/v1/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {API_KEY}",
+        "Content-Type": "application/json",
     }
-
-    endpoints = [
-        f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}",
-        f"https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}",
-    ]
-
-    last_detail = ""
-    for url in endpoints:
-        resp = requests.post(url, json=body, timeout=45)
-        if resp.status_code == 200:
-            raw_text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-            return json.loads(raw_text)
-        last_detail = f"HTTP {resp.status_code}: {resp.text[:300]}"
-
-    raise RuntimeError(last_detail)
+    body = {
+        "model": "llama-3.3-70b-versatile",
+        "messages": [{"role": "user", "content": prompt}],
+        "response_format": {"type": "json_object"},
+        "temperature": 0.3,
+    }
+    resp = post_with_retry(url, headers=headers, json=body, timeout=45)
+    raw_text = resp.json()["choices"][0]["message"]["content"]
+    return json.loads(raw_text)
 
 
 def main():
     try:
-        if not GEMINI_API_KEY:
-            send_telegram("⚠️ <b>GEMINI_API_KEY</b> GitHub Secrets içinde tanımlı değil!")
+        if not API_KEY:
+            send_telegram("⚠️ <b>API Anahtarı</b> GitHub Secrets içinde tanımlı değil!")
             return
 
         papers = fetch_arxiv_papers()
         repos = fetch_github_repos()
-        digest = summarize_with_gemini(papers, repos)
+        digest = summarize_with_llm(papers, repos)
 
         lines = [
             "🛰️ <b>MÜHENDİSLİK, ROBOTİK & ARXIV RADARI</b>",
@@ -197,7 +169,7 @@ def main():
         lines.append("\n<b>💻 YENİ AÇIK KAYNAK REPOLAR (GitHub)</b>")
         for idx, r in enumerate(digest.get("repos", [])[:3], 1):
             lines.append(
-                f"<b>{idx}. {html.escape(r['name'])}</b> (⭐ {r['stars']})\n"
+                f"<b>{idx}. {html.escape(r['name'])}</b> (⭐ {r.get('stars', 0)})\n"
                 f"• {html.escape(r['tr_summary'])}\n"
                 f"• 🔗 <a href=\"{html.escape(r['url'])}\">Repoyu İncele</a>"
             )

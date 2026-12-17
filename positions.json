@@ -6,5 +6,13 @@
     "stop": 25.4,
     "tp": 28.69,
     "last_alert": "2026-12-16_NEARSTOP"
+  },
+  {
+    "ticker": "MEI",
+    "entry": 7.86,
+    "qty": 45.313,
+    "stop": 7.31,
+    "tp": 8.25,
+    "last_alert": ""
   }
 ]
